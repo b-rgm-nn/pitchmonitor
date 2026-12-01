@@ -8,11 +8,11 @@
   const canvas = document.getElementById('pitch-canvas');
   const ctx = canvas.getContext('2d');
 
-  const statusBadge = document.getElementById('status-badge');
-  const a4RefLabel = document.getElementById('a4-ref-label');
   const micSelect = document.getElementById('mic-select');
   const rangeSelect = document.getElementById('range-select');
-  const demoBtn = document.getElementById('demo-btn');
+  const scaleRootSelect = document.getElementById('scale-root-select');
+  const scaleTypeSelect = document.getElementById('scale-type-select');
+  const scalePillWrap = scaleTypeSelect.closest('.pill-scale-wrap');
 
   const noticeBanner = document.getElementById('notice-banner');
   const noticeText = document.getElementById('notice-text');
@@ -45,33 +45,34 @@
   const gateValue = document.getElementById('gate-value');
   const windowSelect = document.getElementById('window-select');
   const spanSelect = document.getElementById('span-select');
-  const demoAudioToggle = document.getElementById('demo-audio-toggle');
 
   // --- Application State ---
   const state = {
-    mode: 'idle', // 'idle' | 'live' | 'demo'
     isRunning: false,
     a4Freq: 440.0,
     rangeKey: 'everything',
+    scaleRoot: 0, // 0 = C
+    scaleType: 'none',
     rmsThreshold: 0.012,
     windowSec: 12,
-    visibleSemitones: 11,
-    autoScroll: true,
-    demoAudio: false,
+    visibleSemitones: 15,
+    autoScroll: true, // Vertical auto-scroll; horizontal timeline always scrolls while running
 
     // Timeline & Viewport
     elapsedSec: 0,
     lastFrameTime: 0,
     viewStartSec: 0,
-    viewCenterMidi: 65.5, // Centered around F4 (shows C4..A#4 initially)
+    viewCenterMidi: 65.5,
     targetCenterMidi: 65.5,
-    manualYOverride: false,
 
     // Recorded pitch points: { t, midi, freq } (midi: null means unvoiced gap)
     points: [],
-    recentMidis: [], // for 3-point median smoothing
+    recentMidis: [],
     lastVoicedInfo: null,
     lastVoicedAt: 0,
+    lastStableFreq: null,
+    pendingOctaveJump: { count: 0, midis: [] },
+    autoScrollEdge: { dir: 0, sinceMs: 0, samples: [] },
 
     // Audio nodes
     audioCtx: null,
@@ -81,26 +82,36 @@
     audioBuffer: null,
     selectedDeviceId: '',
 
-    // Demo synth nodes
-    demoOsc: null,
-    demoGain: null,
-
     // Canvas dimensions
     width: 0,
     height: 0,
     dpr: window.devicePixelRatio || 1,
   };
 
-  const MAX_HISTORY_SEC = 300; // Keep up to 5 minutes of history
-  const PLAYHEAD_ANCHOR = 0.82; // Playhead pins at 82% across plot when scrolling
-  const GUTTER_LEFT = 84;
+  const MAX_HISTORY_SEC = 300;
+  const PLAYHEAD_ANCHOR = 0.85;
+  const GUTTER_LEFT = 82;
   const GUTTER_RIGHT = 12;
-  const GUTTER_TOP = 14;
-  const GUTTER_BOTTOM = 24;
+  const GUTTER_TOP = 12;
+  const GUTTER_BOTTOM = 22;
+  const AUTO_SCROLL_DWELL_MS = 65;
+  const AUTO_SCROLL_MIN_SAMPLES = 3;
+  const AUTO_SCROLL_MIN_CLARITY = 0.82;
 
   // --- Helpers ---
   function clamp(val, min, max) {
     return Math.max(min, Math.min(max, val));
+  }
+
+  function median(arr) {
+    const sorted = arr.slice().sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  }
+
+  function resetAutoScrollEdge() {
+    state.autoScrollEdge.dir = 0;
+    state.autoScrollEdge.sinceMs = 0;
+    state.autoScrollEdge.samples.length = 0;
   }
 
   function median3(a, b, c) {
@@ -116,22 +127,7 @@
     noticeBanner.classList.add('hidden');
   }
 
-  function updateHeaderStatus() {
-    a4RefLabel.textContent = `A4 reference: ${state.a4Freq.toFixed(2)} Hz`;
-
-    statusBadge.classList.remove('paused', 'ready');
-    if (state.isRunning) {
-      statusBadge.textContent = state.mode === 'demo' ? 'DEMO' : 'LIVE';
-    } else if (state.elapsedSec > 0) {
-      statusBadge.textContent = 'PAUSED';
-      statusBadge.classList.add('paused');
-    } else {
-      statusBadge.textContent = 'READY';
-      statusBadge.classList.add('ready');
-    }
-
-    demoBtn.classList.toggle('active', state.mode === 'demo' && state.isRunning);
-
+  function updateControls() {
     if (state.isRunning) {
       toggleBtnLabel.textContent = 'Pause';
       toggleIconPlay.classList.add('hidden');
@@ -145,7 +141,7 @@
 
   function updateListeningTimer() {
     const secs = Math.floor(state.elapsedSec);
-    listeningTimeEl.textContent = `${secs} ${secs === 1 ? 'second' : 'seconds'} of listening`;
+    listeningTimeEl.textContent = `${secs}s`;
   }
 
   function updateReadout(info, stabilityText) {
@@ -153,12 +149,12 @@
       noteDisplay.textContent = '—';
       noteDisplay.className = 'note-display muted';
       solfegeDisplay.textContent = '—';
-      freqDisplay.textContent = '0.00 Hz';
-      tuningStatus.textContent = state.isRunning ? 'Listening…' : (state.elapsedSec > 0 ? 'Paused' : 'Ready to listen');
+      freqDisplay.textContent = '—';
+      tuningStatus.innerHTML = '&nbsp;';
       tuningStatus.className = 'tuning-status';
       tuningBarFill.style.width = '0%';
       tuningBarFill.style.left = '0%';
-      stabilityStatus.textContent = state.isRunning ? 'Waiting for pitch' : 'Tap Start or press Space';
+      stabilityStatus.innerHTML = '&nbsp;';
       return;
     }
 
@@ -170,7 +166,6 @@
     solfegeDisplay.textContent = info.solfege;
     freqDisplay.textContent = `${info.freq.toFixed(2)} Hz`;
 
-    // Tuning color & status
     let toneClass = 'in-tune';
     let barColor = 'var(--accent)';
     if (absCents <= 10) {
@@ -181,18 +176,16 @@
       toneClass = 'warn';
       barColor = 'var(--warn)';
       noteDisplay.className = 'note-display warn';
-      tuningStatus.textContent = `${sign}${roundedCents} cents · ${roundedCents > 0 ? 'Slightly sharp' : 'Slightly flat'}`;
+      tuningStatus.textContent = `${sign}${roundedCents}¢`;
       tuningStatus.className = 'tuning-status warn';
     } else {
       toneClass = 'off';
       barColor = 'var(--danger)';
       noteDisplay.className = 'note-display off';
-      tuningStatus.textContent = `${sign}${roundedCents} cents · ${roundedCents > 0 ? 'Sharp' : 'Flat'}`;
+      tuningStatus.textContent = `${sign}${roundedCents}¢`;
       tuningStatus.className = 'tuning-status off';
     }
 
-    // Update horizontal tuning bar: maps -50..+50 cents onto 0%..100%
-    // When in tune, fills smoothly from left up to the mapped position (matches the clean bar look)
     const pct = clamp(50 + info.cents, 2, 100);
     tuningBarFill.style.left = '0%';
     tuningBarFill.style.width = `${pct}%`;
@@ -204,7 +197,7 @@
         ? '0 0 10px rgba(251, 191, 36, 0.4)'
         : '0 0 10px rgba(248, 113, 113, 0.4)';
 
-    stabilityStatus.textContent = stabilityText || 'Steady note';
+    stabilityStatus.textContent = stabilityText || '';
   }
 
   // --- Audio Setup ---
@@ -256,17 +249,6 @@
     }
   }
 
-  function stopDemoSynth() {
-    if (state.demoOsc) {
-      try { state.demoOsc.stop(); state.demoOsc.disconnect(); } catch (_) {}
-      state.demoOsc = null;
-    }
-    if (state.demoGain) {
-      try { state.demoGain.disconnect(); } catch (_) {}
-      state.demoGain = null;
-    }
-  }
-
   function ensureAudioContext() {
     if (!state.audioCtx) {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -280,11 +262,10 @@
 
   async function startMicrophone() {
     hideNotice();
-    stopDemoSynth();
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       showNotice(
-        'Microphone access requires HTTPS or localhost. Serve this folder locally (e.g. "python3 -m http.server") or click Demo to try the visualizer.'
+        'Microphone access requires HTTPS or localhost. Serve this folder locally (e.g. "python3 -m http.server").'
       );
       return false;
     }
@@ -316,137 +297,47 @@
       state.analyser = analyser;
       state.audioBuffer = new Float32Array(analyser.fftSize);
 
-      // Update mic list now that labels are unlocked
       await populateMicrophones();
       return true;
     } catch (err) {
       const msg =
         err && err.name === 'NotAllowedError'
-          ? 'Microphone permission was denied. Allow microphone access in your browser or click Demo.'
-          : `Could not start microphone (${err.message || err.name}). Try clicking Demo instead.`;
+          ? 'Microphone permission was denied. Allow microphone access in your browser.'
+          : `Could not start microphone (${err.message || err.name}).`;
       showNotice(msg);
       return false;
     }
   }
 
-  // --- Demo Signal Generator ---
-  // Creates a realistic vocal-like phrase (G4 vibrato -> gap -> E4 gliding up to G4 with vibrato -> A4 -> G4)
-  function getDemoPitchMidi(t) {
-    const cycle = t % 12;
-    if (cycle < 0.8) {
-      return null;
-    }
-    if (cycle < 2.4) {
-      // G4 (MIDI 67) with crisp vibrato
-      const vib = Math.sin(cycle * 2 * Math.PI * 5.6) * 0.22;
-      return 67 + vib;
-    }
-    if (cycle < 3.4) {
-      // Breath gap
-      return null;
-    }
-    if (cycle < 5.9) {
-      // E4 (MIDI 64) steady with gentle vibrato
-      const vib = Math.sin(cycle * 2 * Math.PI * 5.2) * 0.08;
-      return 64 + vib;
-    }
-    if (cycle < 6.5) {
-      // Smooth portamento glide E4 -> G4
-      const u = (cycle - 5.9) / 0.6;
-      const smooth = u * u * (3 - 2 * u);
-      return 64 + smooth * 3;
-    }
-    if (cycle < 9.4) {
-      // G4 (MIDI 67) with steady vocal vibrato
-      const vib = Math.sin(cycle * 2 * Math.PI * 5.5) * 0.14;
-      return 67 + vib;
-    }
-    if (cycle < 10.0) {
-      // Brief breath
-      return null;
-    }
-    if (cycle < 11.4) {
-      // F#4 -> G4 scoop
-      const u = clamp((cycle - 10.0) / 0.35, 0, 1);
-      const vib = Math.sin(cycle * 2 * Math.PI * 5.4) * 0.1;
-      return 66 + u + vib;
-    }
-    return null;
-  }
-
-  function updateDemoSynth(freq) {
-    if (!state.demoAudio || !state.isRunning || state.mode !== 'demo') {
-      stopDemoSynth();
-      return;
-    }
-    if (!state.audioCtx) return;
-
-    if (!state.demoOsc) {
-      const osc = state.audioCtx.createOscillator();
-      const gain = state.audioCtx.createGain();
-      osc.type = 'triangle';
-      gain.gain.value = 0;
-      osc.connect(gain);
-      gain.connect(state.audioCtx.destination);
-      osc.start();
-      state.demoOsc = osc;
-      state.demoGain = gain;
-    }
-
-    const now = state.audioCtx.currentTime;
-    if (freq) {
-      state.demoOsc.frequency.setTargetAtTime(freq, now, 0.015);
-      state.demoGain.gain.setTargetAtTime(0.08, now, 0.025);
-    } else {
-      state.demoGain.gain.setTargetAtTime(0.0, now, 0.03);
-    }
-  }
-
   // --- Controls ---
-  async function startLive() {
+  async function startMonitoring() {
     const ok = await startMicrophone();
     if (!ok) return;
-    state.mode = 'live';
     state.isRunning = true;
     state.lastFrameTime = performance.now();
     state.recentMidis = [];
-    updateHeaderStatus();
-  }
-
-  async function startDemo() {
-    hideNotice();
-    stopMicStream();
-    if (state.demoAudio) {
-      await ensureAudioContext();
-    }
-    state.mode = 'demo';
-    state.isRunning = true;
-    state.lastFrameTime = performance.now();
-    state.recentMidis = [];
-    state.manualYOverride = false;
-    updateHeaderStatus();
+    state.lastStableFreq = null;
+    state.pendingOctaveJump = { count: 0, midis: [] };
+    resetAutoScrollEdge();
+    updateControls();
   }
 
   function pauseMonitoring() {
     state.isRunning = false;
-    stopDemoSynth();
-    // Insert a gap marker so resuming doesn't connect old line to new line
+    state.lastStableFreq = null;
+    state.pendingOctaveJump = { count: 0, midis: [] };
+    resetAutoScrollEdge();
     if (state.points.length > 0 && state.points[state.points.length - 1].midi !== null) {
       state.points.push({ t: state.elapsedSec, midi: null, freq: null });
     }
-    updateHeaderStatus();
-    if (!state.lastVoicedInfo) {
-      updateReadout(null);
-    }
+    updateControls();
   }
 
   async function toggleStartPause() {
     if (state.isRunning) {
       pauseMonitoring();
-    } else if (state.mode === 'demo') {
-      await startDemo();
     } else {
-      await startLive();
+      await startMonitoring();
     }
   }
 
@@ -457,8 +348,11 @@
     state.recentMidis = [];
     state.lastVoicedInfo = null;
     state.lastVoicedAt = 0;
+    state.lastStableFreq = null;
+    state.pendingOctaveJump = { count: 0, midis: [] };
+    resetAutoScrollEdge();
     updateListeningTimer();
-    updateHeaderStatus();
+    updateControls();
     updateReadout(null);
   }
 
@@ -487,8 +381,6 @@
       startY: e.clientY,
       origViewStartSec: state.viewStartSec,
       origCenterMidi: state.viewCenterMidi,
-      movedX: false,
-      movedY: false,
     };
   });
 
@@ -499,20 +391,17 @@
     const plotW = Math.max(1, state.width - GUTTER_LEFT - GUTTER_RIGHT);
     const plotH = Math.max(1, state.height - GUTTER_TOP - GUTTER_BOTTOM);
 
-    if (Math.abs(dx) > 6) {
-      dragState.movedX = true;
-      if (state.autoScroll) {
-        state.autoScroll = false;
-        autoScrollToggle.checked = false;
-      }
+    if (Math.abs(dx) > 6 && !state.isRunning) {
       const secDelta = -(dx / plotW) * state.windowSec;
       const maxStart = Math.max(0, state.elapsedSec - state.windowSec * 0.2);
       state.viewStartSec = clamp(dragState.origViewStartSec + secDelta, 0, maxStart);
     }
 
     if (Math.abs(dy) > 6) {
-      dragState.movedY = true;
-      state.manualYOverride = true;
+      if (state.autoScroll) {
+        state.autoScroll = false;
+        autoScrollToggle.checked = false;
+      }
       const midiDelta = (dy / plotH) * state.visibleSemitones;
       const nextCenter = clamp(dragState.origCenterMidi + midiDelta, 34, 92);
       state.viewCenterMidi = nextCenter;
@@ -532,7 +421,10 @@
     'wheel',
     (e) => {
       e.preventDefault();
-      state.manualYOverride = true;
+      if (state.autoScroll) {
+        state.autoScroll = false;
+        autoScrollToggle.checked = false;
+      }
       const step = (e.deltaY / 120) * 1.5;
       const nextCenter = clamp(state.viewCenterMidi - step, 34, 92);
       state.viewCenterMidi = nextCenter;
@@ -541,9 +433,9 @@
     { passive: false }
   );
 
-  // Double-click canvas to re-enable auto vertical centering
   canvasContainer.addEventListener('dblclick', () => {
-    state.manualYOverride = false;
+    state.autoScroll = true;
+    autoScrollToggle.checked = true;
   });
 
   // --- Main Sampling & Render Loop ---
@@ -555,29 +447,50 @@
     state.elapsedSec += dt;
 
     let detectedFreq = null;
+    let detectedClarity = 0;
     const range = PD.PITCH_RANGES[state.rangeKey] || PD.PITCH_RANGES.everything;
 
-    if (state.mode === 'demo') {
-      const demoMidi = getDemoPitchMidi(state.elapsedSec);
-      if (demoMidi !== null) {
-        detectedFreq = PD.midiToFreq(demoMidi, state.a4Freq);
-      }
-      updateDemoSynth(detectedFreq);
-    } else if (state.mode === 'live' && state.analyser && state.audioBuffer) {
+    if (state.analyser && state.audioBuffer) {
       state.analyser.getFloatTimeDomainData(state.audioBuffer);
+      const prevFreq = nowMs - state.lastVoicedAt < 350 ? state.lastStableFreq : null;
       const res = PD.detectPitchYIN(state.audioBuffer, state.audioCtx.sampleRate, {
         rmsThreshold: state.rmsThreshold,
         yinThreshold: 0.15,
         minFreq: range.minHz,
         maxFreq: range.maxHz,
+        prevFreq,
       });
       if (res) {
         detectedFreq = res.freq;
+        detectedClarity = res.clarity;
       }
     }
 
     if (detectedFreq !== null) {
-      const rawMidi = PD.freqToMidi(detectedFreq, state.a4Freq);
+      let rawMidi = PD.freqToMidi(detectedFreq, state.a4Freq);
+
+      // Guard against brief 1-2 frame octave jump glitches (±10.5 to ±13.5 semitones)
+      if (state.lastStableFreq && nowMs - state.lastVoicedAt < 250) {
+        const lastMidi = PD.freqToMidi(state.lastStableFreq, state.a4Freq);
+        const jump = Math.abs(rawMidi - lastMidi);
+        if (jump >= 10.5 && jump <= 13.5) {
+          state.pendingOctaveJump.count++;
+          state.pendingOctaveJump.midis.push(rawMidi);
+          if (state.pendingOctaveJump.count < 3) {
+            // Hold previous octave briefly until jump is confirmed across 3 consecutive frames
+            rawMidi = lastMidi;
+          } else {
+            rawMidi = median(state.pendingOctaveJump.midis);
+            state.pendingOctaveJump = { count: 0, midis: [] };
+            state.recentMidis = [];
+          }
+        } else {
+          state.pendingOctaveJump = { count: 0, midis: [] };
+        }
+      } else {
+        state.pendingOctaveJump = { count: 0, midis: [] };
+      }
+
       state.recentMidis.push(rawMidi);
       if (state.recentMidis.length > 3) {
         state.recentMidis.shift();
@@ -598,19 +511,52 @@
 
       state.lastVoicedInfo = info;
       state.lastVoicedAt = nowMs;
+      state.lastStableFreq = smoothedFreq;
 
-      // Auto-follow vertical view if pitch nears top/bottom edge
-      if (!state.manualYOverride) {
+      // Outlier-resistant vertical auto-scroll:
+      // Require sustained, high-clarity pitch near/beyond the edge before nudging the view
+      if (state.autoScroll) {
         const halfSpan = state.visibleSemitones / 2;
-        const margin = Math.max(1.5, state.visibleSemitones * 0.22);
-        if (smoothedMidi > state.targetCenterMidi + halfSpan - margin) {
-          state.targetCenterMidi = clamp(smoothedMidi - halfSpan + margin + 1, 34, 92);
-        } else if (smoothedMidi < state.targetCenterMidi - halfSpan + margin) {
-          state.targetCenterMidi = clamp(smoothedMidi + halfSpan - margin - 1, 34, 92);
+        const triggerMargin = 0.75;
+        const settleMargin = 1.25;
+        let edgeDir = 0;
+
+        if (detectedClarity >= AUTO_SCROLL_MIN_CLARITY) {
+          if (smoothedMidi > state.targetCenterMidi + halfSpan - triggerMargin) {
+            edgeDir = 1;
+          } else if (smoothedMidi < state.targetCenterMidi - halfSpan + triggerMargin) {
+            edgeDir = -1;
+          }
         }
+
+        if (edgeDir === 0) {
+          resetAutoScrollEdge();
+        } else if (edgeDir !== state.autoScrollEdge.dir) {
+          state.autoScrollEdge.dir = edgeDir;
+          state.autoScrollEdge.sinceMs = nowMs;
+          state.autoScrollEdge.samples = [smoothedMidi];
+        } else {
+          state.autoScrollEdge.samples.push(smoothedMidi);
+          if (state.autoScrollEdge.samples.length > 20) {
+            state.autoScrollEdge.samples.shift();
+          }
+          if (
+            nowMs - state.autoScrollEdge.sinceMs >= AUTO_SCROLL_DWELL_MS &&
+            state.autoScrollEdge.samples.length >= AUTO_SCROLL_MIN_SAMPLES
+          ) {
+            const stableMidi = median(state.autoScrollEdge.samples);
+            if (edgeDir === 1) {
+              state.targetCenterMidi = clamp(stableMidi - halfSpan + settleMargin, 34, 92);
+            } else {
+              state.targetCenterMidi = clamp(stableMidi + halfSpan - settleMargin, 34, 92);
+            }
+          }
+        }
+      } else {
+        resetAutoScrollEdge();
       }
 
-      // Compute stability over the last 0.45s of voiced points
+      // Stability over the last 0.45s of voiced points
       const cutoff = state.elapsedSec - 0.45;
       const recentVoiced = [];
       for (let i = state.points.length - 1; i >= 0; i--) {
@@ -624,30 +570,30 @@
       updateReadout(info, stability);
     } else {
       state.recentMidis = [];
+      state.pendingOctaveJump = { count: 0, midis: [] };
+      resetAutoScrollEdge();
       if (state.points.length > 0 && state.points[state.points.length - 1].midi !== null) {
         state.points.push({ t: state.elapsedSec, midi: null, freq: null });
       }
-      // Keep last note visible briefly (350ms) so short staccato notes are readable
       if (nowMs - state.lastVoicedAt > 450) {
         state.lastVoicedInfo = null;
+        state.lastStableFreq = null;
         updateReadout(null);
       }
     }
 
-    // Prune old history beyond MAX_HISTORY_SEC
+    // Prune old history
     const oldestAllowed = state.elapsedSec - MAX_HISTORY_SEC;
     while (state.points.length > 0 && state.points[0].t < oldestAllowed) {
       state.points.shift();
     }
 
-    // Auto-scroll timeline
-    if (state.autoScroll) {
-      const anchorSec = state.windowSec * PLAYHEAD_ANCHOR;
-      if (state.elapsedSec > anchorSec) {
-        state.viewStartSec = state.elapsedSec - anchorSec;
-      } else {
-        state.viewStartSec = 0;
-      }
+    // Horizontal timeline always scrolls while running (even when vertical auto-scroll is off)
+    const anchorSec = state.windowSec * PLAYHEAD_ANCHOR;
+    if (state.elapsedSec > anchorSec) {
+      state.viewStartSec = state.elapsedSec - anchorSec;
+    } else {
+      state.viewStartSec = 0;
     }
 
     updateListeningTimer();
@@ -658,8 +604,7 @@
     const h = state.height;
     if (w <= 0 || h <= 0) return;
 
-    // Smooth vertical camera glide
-    state.viewCenterMidi += (state.targetCenterMidi - state.viewCenterMidi) * 0.12;
+    state.viewCenterMidi += (state.targetCenterMidi - state.viewCenterMidi) * 0.22;
 
     ctx.save();
     ctx.scale(state.dpr, state.dpr);
@@ -681,60 +626,119 @@
 
     const rowHeight = plotH / state.visibleSemitones;
     const activeMidi = state.lastVoicedInfo ? state.lastVoicedInfo.midi : null;
+    const hasScale = state.scaleType !== 'none';
 
-    // 1. Highlight band for active note row
+    const firstMidi = Math.ceil(minMidi - 0.5);
+    const lastMidi = Math.floor(maxMidi + 0.5);
+
+    // 1. Scale highlight bands (clipped to plot area)
+    if (hasScale) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotLeft, plotTop, plotW, plotH);
+      ctx.clip();
+
+      for (let m = firstMidi; m <= lastMidi; m++) {
+        const role = PD.getScaleNoteRole(m, state.scaleRoot, state.scaleType);
+        if (role !== 'root' && role !== 'scale') continue;
+
+        const y = midiToY(m);
+        const bandH = rowHeight * 0.84;
+        ctx.fillStyle =
+          role === 'root'
+            ? 'rgba(56, 189, 248, 0.11)'
+            : 'rgba(56, 189, 248, 0.045)';
+        ctx.fillRect(plotLeft, y - bandH / 2, plotW, bandH);
+      }
+
+      ctx.restore();
+    }
+
+    // 2. Highlight band for active note row
     if (activeMidi !== null && activeMidi >= minMidi - 0.5 && activeMidi <= maxMidi + 0.5) {
       const yCenter = midiToY(activeMidi);
       const grad = ctx.createLinearGradient(plotLeft, yCenter - rowHeight * 0.85, plotLeft, yCenter + rowHeight * 0.85);
       grad.addColorStop(0, 'rgba(0, 230, 153, 0)');
-      grad.addColorStop(0.5, 'rgba(0, 230, 153, 0.11)');
+      grad.addColorStop(0.5, 'rgba(0, 230, 153, 0.13)');
       grad.addColorStop(1, 'rgba(0, 230, 153, 0)');
       ctx.fillStyle = grad;
       ctx.fillRect(plotLeft, Math.max(plotTop, yCenter - rowHeight * 0.85), plotW, rowHeight * 1.7);
     }
 
-    // 2. Horizontal semitone grid lines & Y-axis labels
-    const firstMidi = Math.ceil(minMidi - 0.2);
-    const lastMidi = Math.floor(maxMidi + 0.2);
-
+    // 3. Horizontal semitone grid lines & Y-axis labels
     ctx.textBaseline = 'middle';
     for (let m = firstMidi; m <= lastMidi; m++) {
       const y = midiToY(m);
-      if (y < plotTop - 4 || y > plotBottom + 4) continue;
+      if (y < plotTop - 2 || y > plotBottom + 2) continue;
 
       const isActive = activeMidi === m;
       const isNaturalC = ((m % 12) + 12) % 12 === 0;
+      const scaleRole = hasScale ? PD.getScaleNoteRole(m, state.scaleRoot, state.scaleType) : null;
 
-      // Horizontal grid line
+      // Grid line color
+      let lineStroke;
+      if (isActive) {
+        lineStroke = 'rgba(0, 230, 153, 0.28)';
+      } else if (scaleRole === 'root') {
+        lineStroke = 'rgba(56, 189, 248, 0.32)';
+      } else if (scaleRole === 'scale') {
+        lineStroke = 'rgba(56, 189, 248, 0.14)';
+      } else if (scaleRole === 'outside') {
+        lineStroke = 'rgba(255, 255, 255, 0.025)';
+      } else {
+        lineStroke = isNaturalC ? 'rgba(255, 255, 255, 0.09)' : 'rgba(255, 255, 255, 0.045)';
+      }
+
       ctx.beginPath();
       ctx.moveTo(plotLeft, Math.round(y) + 0.5);
       ctx.lineTo(plotRight, Math.round(y) + 0.5);
-      ctx.strokeStyle = isActive
-        ? 'rgba(0, 230, 153, 0.22)'
-        : isNaturalC
-        ? 'rgba(255, 255, 255, 0.09)'
-        : 'rgba(255, 255, 255, 0.045)';
+      ctx.strokeStyle = lineStroke;
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      // Note name (left)
+      // Root marker bar on far left when scale is active
+      if (scaleRole === 'root') {
+        ctx.fillStyle = isActive ? '#00e699' : '#38bdf8';
+        ctx.fillRect(3, y - 5, 2.5, 10);
+      }
+
+      // Note name
       const noteName = PD.midiToName(m);
-      ctx.font = isActive
+      ctx.font = isActive || scaleRole === 'root'
         ? '700 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif'
         : '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
-      ctx.fillStyle = isActive ? '#00e699' : '#c8d3e3';
-      ctx.textAlign = 'left';
-      ctx.fillText(noteName, 12, y);
 
-      // Frequency Hz (right side of gutter)
+      if (isActive) {
+        ctx.fillStyle = '#00e699';
+      } else if (scaleRole === 'root') {
+        ctx.fillStyle = '#7dd3fc';
+      } else if (scaleRole === 'scale') {
+        ctx.fillStyle = '#e2e8f0';
+      } else if (scaleRole === 'outside') {
+        ctx.fillStyle = 'rgba(139, 153, 175, 0.32)';
+      } else {
+        ctx.fillStyle = '#c8d3e3';
+      }
+      ctx.textAlign = 'left';
+      ctx.fillText(noteName, 11, y);
+
+      // Frequency Hz
       const hz = Math.round(PD.midiToFreq(m, state.a4Freq));
       ctx.font = '500 10px ui-monospace, "SF Mono", Menlo, monospace';
-      ctx.fillStyle = isActive ? 'rgba(0, 230, 153, 0.85)' : 'rgba(139, 153, 175, 0.55)';
+      if (isActive) {
+        ctx.fillStyle = 'rgba(0, 230, 153, 0.85)';
+      } else if (scaleRole === 'root') {
+        ctx.fillStyle = 'rgba(125, 211, 252, 0.75)';
+      } else if (scaleRole === 'outside') {
+        ctx.fillStyle = 'rgba(139, 153, 175, 0.24)';
+      } else {
+        ctx.fillStyle = 'rgba(139, 153, 175, 0.55)';
+      }
       ctx.textAlign = 'right';
-      ctx.fillText(String(hz), plotLeft - 10, y);
+      ctx.fillText(String(hz), plotLeft - 9, y);
     }
 
-    // 3. Vertical time grid lines & X-axis labels
+    // 4. Vertical time grid lines & X-axis labels
     const tickStep = state.windowSec <= 8 ? 2 : state.windowSec <= 16 ? 4 : 6;
     const firstTick = Math.ceil(state.viewStartSec / tickStep) * tickStep;
     const endTime = state.viewStartSec + state.windowSec;
@@ -756,16 +760,15 @@
 
       ctx.fillStyle = 'rgba(139, 153, 175, 0.55)';
       const labelX = Math.max(plotLeft + 8, Math.min(plotRight - 10, x));
-      ctx.fillText(`${Math.round(t)}s`, labelX, plotBottom + 7);
+      ctx.fillText(`${Math.round(t)}s`, labelX, plotBottom + 6);
     }
 
-    // 4. Clip to plot area for playhead & pitch trace
+    // 5. Clip to plot area for playhead & pitch trace
     ctx.save();
     ctx.beginPath();
     ctx.rect(plotLeft, plotTop, plotW, plotH);
     ctx.clip();
 
-    // Playhead vertical line
     const playheadX = timeToX(state.elapsedSec);
     if (playheadX >= plotLeft && playheadX <= plotRight) {
       ctx.beginPath();
@@ -776,7 +779,6 @@
       ctx.stroke();
     }
 
-    // Pitch trace
     if (state.points.length > 0) {
       ctx.save();
       ctx.strokeStyle = '#00e699';
@@ -804,7 +806,6 @@
         const x = timeToX(pt.t);
         const y = midiToY(pt.midi);
 
-        // Break segment on time gap or sudden >10-semitone jump
         const shouldBreak =
           !inSegment ||
           !prevPt ||
@@ -822,7 +823,6 @@
       ctx.stroke();
       ctx.restore();
 
-      // Current active dot on the playhead
       const lastPt = state.points[state.points.length - 1];
       if (lastPt && lastPt.midi !== null && state.elapsedSec - lastPt.t < 0.15) {
         const dotX = timeToX(lastPt.t);
@@ -845,7 +845,7 @@
       }
     }
 
-    ctx.restore(); // unclip
+    ctx.restore();
     ctx.restore();
   }
 
@@ -858,30 +858,15 @@
   // --- Event Listeners ---
   toggleBtn.addEventListener('click', toggleStartPause);
   clearBtn.addEventListener('click', clearHistory);
-
-  demoBtn.addEventListener('click', async () => {
-    if (state.mode === 'demo' && state.isRunning) {
-      pauseMonitoring();
-      state.mode = 'idle';
-      updateHeaderStatus();
-    } else {
-      await startDemo();
-    }
-  });
-
   noticeDismiss.addEventListener('click', hideNotice);
 
   autoScrollToggle.addEventListener('change', () => {
     state.autoScroll = autoScrollToggle.checked;
-    if (state.autoScroll) {
-      const anchorSec = state.windowSec * PLAYHEAD_ANCHOR;
-      state.viewStartSec = state.elapsedSec > anchorSec ? state.elapsedSec - anchorSec : 0;
-    }
   });
 
   micSelect.addEventListener('change', async () => {
     state.selectedDeviceId = micSelect.value;
-    if (state.mode === 'live' && state.isRunning) {
+    if (state.isRunning) {
       await startMicrophone();
     }
   });
@@ -890,13 +875,27 @@
     state.rangeKey = rangeSelect.value;
     const r = PD.PITCH_RANGES[state.rangeKey];
     if (r) {
-      state.manualYOverride = false;
       if (state.rangeKey === 'everything') {
         state.targetCenterMidi = 65.5;
       } else {
         state.targetCenterMidi = (r.minMidi + r.maxMidi) / 2;
       }
     }
+  });
+
+  function updateScaleUI() {
+    const active = state.scaleType !== 'none';
+    scaleRootSelect.classList.toggle('hidden', !active);
+    scalePillWrap.classList.toggle('active', active);
+  }
+
+  scaleRootSelect.addEventListener('change', () => {
+    state.scaleRoot = parseInt(scaleRootSelect.value, 10) || 0;
+  });
+
+  scaleTypeSelect.addEventListener('change', () => {
+    state.scaleType = scaleTypeSelect.value;
+    updateScaleUI();
   });
 
   // Settings Modal
@@ -918,7 +917,6 @@
     state.a4Freq = parsed;
     a4Slider.value = clamp(parsed, 415, 466);
     a4Input.value = parsed.toFixed(2);
-    updateHeaderStatus();
   }
 
   a4Slider.addEventListener('input', () => setA4(a4Slider.value));
@@ -942,16 +940,7 @@
   });
 
   spanSelect.addEventListener('change', () => {
-    state.visibleSemitones = parseInt(spanSelect.value, 10) || 11;
-  });
-
-  demoAudioToggle.addEventListener('change', async () => {
-    state.demoAudio = demoAudioToggle.checked;
-    if (state.demoAudio && state.mode === 'demo' && state.isRunning) {
-      await ensureAudioContext();
-    } else if (!state.demoAudio) {
-      stopDemoSynth();
-    }
+    state.visibleSemitones = parseInt(spanSelect.value, 10) || 15;
   });
 
   // Keyboard shortcuts
@@ -973,7 +962,8 @@
 
   // --- Initialize ---
   populateMicrophones();
-  updateHeaderStatus();
+  updateScaleUI();
+  updateControls();
   updateListeningTimer();
   updateReadout(null);
   requestAnimationFrame(frameLoop);

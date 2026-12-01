@@ -8,6 +8,31 @@
   const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
   const SOLFEGE_NAMES = ['DO', 'DO#', 'RE', 'RE#', 'MI', 'FA', 'FA#', 'SOL', 'SOL#', 'LA', 'LA#', 'SI'];
 
+  const SCALES = {
+    none:             { label: 'None', intervals: null },
+    major:            { label: 'Major', intervals: [0, 2, 4, 5, 7, 9, 11] },
+    minor:            { label: 'Natural Minor', intervals: [0, 2, 3, 5, 7, 8, 10] },
+    harmonic_minor:   { label: 'Harmonic Minor', intervals: [0, 2, 3, 5, 7, 8, 11] },
+    melodic_minor:    { label: 'Melodic Minor', intervals: [0, 2, 3, 5, 7, 9, 11] },
+    major_pentatonic: { label: 'Major Pentatonic', intervals: [0, 2, 4, 7, 9] },
+    minor_pentatonic: { label: 'Minor Pentatonic', intervals: [0, 3, 5, 7, 10] },
+    blues:            { label: 'Blues', intervals: [0, 3, 5, 6, 7, 10] },
+    dorian:           { label: 'Dorian', intervals: [0, 2, 3, 5, 7, 9, 10] },
+    mixolydian:       { label: 'Mixolydian', intervals: [0, 2, 4, 5, 7, 9, 10] },
+    lydian:           { label: 'Lydian', intervals: [0, 2, 4, 6, 7, 9, 11] },
+    phrygian:         { label: 'Phrygian', intervals: [0, 1, 3, 5, 7, 8, 10] },
+  };
+
+  function getScaleNoteRole(midi, rootPitchClass, scaleKey) {
+    const scale = SCALES[scaleKey];
+    if (!scale || !scale.intervals) return null;
+    const pc = ((midi % 12) + 12) % 12;
+    const interval = ((pc - rootPitchClass) % 12 + 12) % 12;
+    if (interval === 0) return 'root';
+    if (scale.intervals.includes(interval)) return 'scale';
+    return 'outside';
+  }
+
   const PITCH_RANGES = {
     everything: { label: 'Everything', minMidi: 36, maxMidi: 88, minHz: 60, maxHz: 1400 },
     soprano:    { label: 'Soprano (C4–C6)', minMidi: 60, maxMidi: 84, minHz: 240, maxHz: 1150 },
@@ -63,8 +88,30 @@
     return Math.sqrt(sum / buffer.length);
   }
 
+  function findLocalMinNear(yinBuffer, centerTau, radius, minTau, maxTau) {
+    const start = Math.max(minTau, Math.floor(centerTau - radius));
+    const end = Math.min(maxTau, Math.ceil(centerTau + radius));
+    let bestTau = -1;
+    let bestVal = Infinity;
+    for (let t = start; t <= end; t++) {
+      if (yinBuffer[t] < bestVal) {
+        bestVal = yinBuffer[t];
+        bestTau = t;
+      }
+    }
+    if (bestTau === -1) return -1;
+    // Refine to exact local trough if on a slope
+    while (bestTau > minTau && yinBuffer[bestTau - 1] < yinBuffer[bestTau]) {
+      bestTau--;
+    }
+    while (bestTau < maxTau && yinBuffer[bestTau + 1] < yinBuffer[bestTau]) {
+      bestTau++;
+    }
+    return bestTau;
+  }
+
   /**
-   * YIN pitch detection on a Float32Array audio buffer.
+   * YIN pitch detection on a Float32Array audio buffer with octave-jump protection.
    * Returns { freq, clarity, rms } or null if unvoiced / silent.
    */
   function detectPitchYIN(buffer, sampleRate, options = {}) {
@@ -73,6 +120,7 @@
       yinThreshold = 0.15,
       minFreq = 60,
       maxFreq = 1400,
+      prevFreq = null,
     } = options;
 
     const rms = computeRms(buffer);
@@ -119,6 +167,64 @@
       return null;
     }
 
+    // Guard 1: Check if 2*tauEstimate is a much deeper fundamental (prevents 2nd-harmonic octave-up lock)
+    const doubleTauTarget = tauEstimate * 2;
+    if (doubleTauTarget <= maxTau) {
+      const tauDouble = findLocalMinNear(
+        yinBuffer,
+        doubleTauTarget,
+        Math.max(2, doubleTauTarget * 0.06),
+        minTau,
+        maxTau
+      );
+      if (
+        tauDouble !== -1 &&
+        yinBuffer[tauDouble] < yinBuffer[tauEstimate] * 0.7 &&
+        yinBuffer[tauEstimate] - yinBuffer[tauDouble] > 0.035
+      ) {
+        tauEstimate = tauDouble;
+      }
+    }
+
+    // Guard 2: Temporal octave continuity when previous frequency is known
+    if (prevFreq && prevFreq >= minFreq && prevFreq <= maxFreq) {
+      const prevTau = sampleRate / prevFreq;
+      const ratio = tauEstimate / prevTau;
+
+      // Possible erroneous octave-down jump (tau doubled because fundamental slightly exceeded yinThreshold)
+      if (ratio >= 1.82 && ratio <= 2.18) {
+        const tauNearPrev = findLocalMinNear(
+          yinBuffer,
+          prevTau,
+          Math.max(2, prevTau * 0.12),
+          minTau,
+          maxTau
+        );
+        if (
+          tauNearPrev !== -1 &&
+          yinBuffer[tauNearPrev] < Math.min(0.26, yinBuffer[tauEstimate] + 0.12)
+        ) {
+          tauEstimate = tauNearPrev;
+        }
+      }
+      // Possible erroneous octave-up jump (2nd harmonic dipped below threshold, but prevTau is clearly cleaner)
+      else if (ratio >= 0.45 && ratio <= 0.55) {
+        const tauNearPrev = findLocalMinNear(
+          yinBuffer,
+          prevTau,
+          Math.max(2, prevTau * 0.12),
+          minTau,
+          maxTau
+        );
+        if (
+          tauNearPrev !== -1 &&
+          yinBuffer[tauNearPrev] + 0.025 < yinBuffer[tauEstimate]
+        ) {
+          tauEstimate = tauNearPrev;
+        }
+      }
+    }
+
     const clarity = 1 - yinBuffer[tauEstimate];
 
     let betterTau = tauEstimate;
@@ -145,7 +251,7 @@
    */
   function classifyStability(recentPoints) {
     if (!recentPoints || recentPoints.length < 6) {
-      return 'Listening…';
+      return '';
     }
 
     const midis = recentPoints.map((p) => p.midi);
@@ -191,6 +297,8 @@
     NOTE_NAMES,
     SOLFEGE_NAMES,
     PITCH_RANGES,
+    SCALES,
+    getScaleNoteRole,
     freqToMidi,
     midiToFreq,
     freqToNoteInfo,
