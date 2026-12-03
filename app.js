@@ -53,7 +53,7 @@
     rangeKey: 'everything',
     scaleRoot: 0, // 0 = C
     scaleType: 'none',
-    rmsThreshold: 0.012,
+    rmsThreshold: Math.pow(10, -48 / 20), // -48 dB (~0.004 RMS)
     windowSec: 12,
     visibleSemitones: 15,
     autoScroll: true, // Vertical auto-scroll; horizontal timeline always scrolls while running
@@ -77,6 +77,7 @@
     // Audio nodes
     audioCtx: null,
     analyser: null,
+    filterNode: null,
     mediaStream: null,
     sourceNode: null,
     audioBuffer: null,
@@ -96,7 +97,7 @@
   const GUTTER_BOTTOM = 22;
   const AUTO_SCROLL_DWELL_MS = 65;
   const AUTO_SCROLL_MIN_SAMPLES = 3;
-  const AUTO_SCROLL_MIN_CLARITY = 0.82;
+  const AUTO_SCROLL_MIN_CLARITY = 0.76;
 
   // --- Helpers ---
   function clamp(val, min, max) {
@@ -243,6 +244,10 @@
       try { state.sourceNode.disconnect(); } catch (_) {}
       state.sourceNode = null;
     }
+    if (state.filterNode) {
+      try { state.filterNode.disconnect(); } catch (_) {}
+      state.filterNode = null;
+    }
     if (state.mediaStream) {
       state.mediaStream.getTracks().forEach((t) => t.stop());
       state.mediaStream = null;
@@ -286,14 +291,21 @@
       const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
       state.mediaStream = stream;
 
+      const highpass = state.audioCtx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 55;
+      highpass.Q.value = 0.707;
+
       const analyser = state.audioCtx.createAnalyser();
       analyser.fftSize = 4096;
       analyser.smoothingTimeConstant = 0;
 
       const source = state.audioCtx.createMediaStreamSource(stream);
-      source.connect(analyser);
+      source.connect(highpass);
+      highpass.connect(analyser);
 
       state.sourceNode = source;
+      state.filterNode = highpass;
       state.analyser = analyser;
       state.audioBuffer = new Float32Array(analyser.fftSize);
 
@@ -455,7 +467,7 @@
       const prevFreq = nowMs - state.lastVoicedAt < 350 ? state.lastStableFreq : null;
       const res = PD.detectPitchYIN(state.audioBuffer, state.audioCtx.sampleRate, {
         rmsThreshold: state.rmsThreshold,
-        yinThreshold: 0.15,
+        yinThreshold: 0.22,
         minFreq: range.minHz,
         maxFreq: range.maxHz,
         prevFreq,
@@ -501,7 +513,7 @@
           : rawMidi;
 
       const smoothedFreq = PD.midiToFreq(smoothedMidi, state.a4Freq);
-      const info = PD.freqToNoteInfo(smoothedFreq, state.a4Freq);
+      const info = PD.freqToNoteInfo(smoothedFreq, state.a4Freq, state.scaleRoot, state.scaleType);
 
       state.points.push({
         t: state.elapsedSec,
@@ -703,7 +715,7 @@
       }
 
       // Note name
-      const noteName = PD.midiToName(m);
+      const noteName = PD.midiToName(m, state.scaleRoot, state.scaleType);
       ctx.font = isActive || scaleRole === 'root'
         ? '700 11px -apple-system, BlinkMacSystemFont, "Inter", sans-serif'
         : '600 10.5px -apple-system, BlinkMacSystemFont, "Inter", sans-serif';
@@ -887,10 +899,30 @@
     const active = state.scaleType !== 'none';
     scaleRootSelect.classList.toggle('hidden', !active);
     scalePillWrap.classList.toggle('active', active);
+
+    // Update root note labels to use proper sharp/flat spelling for this scale type
+    for (let i = 0; i < scaleRootSelect.options.length; i++) {
+      const opt = scaleRootSelect.options[i];
+      const pc = parseInt(opt.value, 10);
+      opt.textContent = PD.getScaleRootLabel(pc, state.scaleType);
+    }
+
+    // Refresh current readout spelling if a note is displayed
+    if (state.lastVoicedInfo) {
+      const refreshed = PD.freqToNoteInfo(
+        state.lastVoicedInfo.freq,
+        state.a4Freq,
+        state.scaleRoot,
+        state.scaleType
+      );
+      state.lastVoicedInfo = refreshed;
+      updateReadout(refreshed, stabilityStatus.textContent);
+    }
   }
 
   scaleRootSelect.addEventListener('change', () => {
     state.scaleRoot = parseInt(scaleRootSelect.value, 10) || 0;
+    updateScaleUI();
   });
 
   scaleTypeSelect.addEventListener('change', () => {
@@ -923,16 +955,14 @@
   a4Input.addEventListener('change', () => setA4(a4Input.value));
   a4Reset.addEventListener('click', () => setA4(440));
 
-  function updateGateLabel(val) {
-    if (val <= 0.007) return 'High sensitivity';
-    if (val <= 0.018) return 'Medium';
-    if (val <= 0.032) return 'Low sensitivity';
-    return 'Strict gate';
+  function setGateDb(db) {
+    const clampedDb = clamp(Number(db), -68, -26);
+    state.rmsThreshold = Math.pow(10, clampedDb / 20);
+    gateValue.textContent = `${Math.round(clampedDb)} dB`;
   }
 
   gateSlider.addEventListener('input', () => {
-    state.rmsThreshold = parseFloat(gateSlider.value);
-    gateValue.textContent = updateGateLabel(state.rmsThreshold);
+    setGateDb(gateSlider.value);
   });
 
   windowSelect.addEventListener('change', () => {

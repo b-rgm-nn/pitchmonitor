@@ -5,23 +5,67 @@
 (function (root) {
   'use strict';
 
-  const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
-  const SOLFEGE_NAMES = ['DO', 'DO#', 'RE', 'RE#', 'MI', 'FA', 'FA#', 'SOL', 'SOL#', 'LA', 'LA#', 'SI'];
+  const NOTE_NAMES_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+  const NOTE_NAMES_FLAT  = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+  const NOTE_NAMES = NOTE_NAMES_SHARP;
+
+  const SOLFEGE_SHARP = ['DO', 'DO#', 'RE', 'RE#', 'MI', 'FA', 'FA#', 'SOL', 'SOL#', 'LA', 'LA#', 'SI'];
+  const SOLFEGE_FLAT  = ['DO', 'REb', 'RE', 'MIb', 'MI', 'FA', 'SOLb', 'SOL', 'LAb', 'LA', 'SIb', 'SI'];
+  const SOLFEGE_NAMES = SOLFEGE_SHARP;
+
+  // Major keys whose standard key signature uses flats: F (5), Bb (10), Eb (3), Ab (8), Db (1)
+  const FLAT_MAJOR_KEYS = new Set([5, 10, 3, 8, 1]);
 
   const SCALES = {
-    none:             { label: 'None', intervals: null },
-    major:            { label: 'Major', intervals: [0, 2, 4, 5, 7, 9, 11] },
-    minor:            { label: 'Natural Minor', intervals: [0, 2, 3, 5, 7, 8, 10] },
-    harmonic_minor:   { label: 'Harmonic Minor', intervals: [0, 2, 3, 5, 7, 8, 11] },
-    melodic_minor:    { label: 'Melodic Minor', intervals: [0, 2, 3, 5, 7, 9, 11] },
-    major_pentatonic: { label: 'Major Pentatonic', intervals: [0, 2, 4, 7, 9] },
-    minor_pentatonic: { label: 'Minor Pentatonic', intervals: [0, 3, 5, 7, 10] },
-    blues:            { label: 'Blues', intervals: [0, 3, 5, 6, 7, 10] },
-    dorian:           { label: 'Dorian', intervals: [0, 2, 3, 5, 7, 9, 10] },
-    mixolydian:       { label: 'Mixolydian', intervals: [0, 2, 4, 5, 7, 9, 10] },
-    lydian:           { label: 'Lydian', intervals: [0, 2, 4, 6, 7, 9, 11] },
-    phrygian:         { label: 'Phrygian', intervals: [0, 1, 3, 5, 7, 8, 10] },
+    none:             { label: 'None', intervals: null, relMajorOffset: 0 },
+    major:            { label: 'Major', intervals: [0, 2, 4, 5, 7, 9, 11], relMajorOffset: 0 },
+    minor:            { label: 'Natural Minor', intervals: [0, 2, 3, 5, 7, 8, 10], relMajorOffset: 3 },
+    harmonic_minor:   { label: 'Harmonic Minor', intervals: [0, 2, 3, 5, 7, 8, 11], relMajorOffset: 3 },
+    melodic_minor:    { label: 'Melodic Minor', intervals: [0, 2, 3, 5, 7, 9, 11], relMajorOffset: 3 },
+    major_pentatonic: { label: 'Major Pentatonic', intervals: [0, 2, 4, 7, 9], relMajorOffset: 0 },
+    minor_pentatonic: { label: 'Minor Pentatonic', intervals: [0, 3, 5, 7, 10], relMajorOffset: 3 },
+    blues:            { label: 'Blues', intervals: [0, 3, 5, 6, 7, 10], relMajorOffset: 3 },
+    dorian:           { label: 'Dorian', intervals: [0, 2, 3, 5, 7, 9, 10], relMajorOffset: 10 },
+    mixolydian:       { label: 'Mixolydian', intervals: [0, 2, 4, 5, 7, 9, 10], relMajorOffset: 5 },
+    lydian:           { label: 'Lydian', intervals: [0, 2, 4, 6, 7, 9, 11], relMajorOffset: 7 },
+    phrygian:         { label: 'Phrygian', intervals: [0, 1, 3, 5, 7, 8, 10], relMajorOffset: 8 },
   };
+
+  function scaleUsesFlats(rootPitchClass, scaleKey) {
+    const scale = SCALES[scaleKey];
+    if (!scale || !scale.intervals) return false;
+    const relMajor = ((rootPitchClass + scale.relMajorOffset) % 12 + 12) % 12;
+    if (relMajor === 6 && scale.relMajorOffset === 3) return true; // Prefer Eb minor over D# minor
+    return FLAT_MAJOR_KEYS.has(relMajor);
+  }
+
+  function getScaleRootLabel(rootPitchClass, scaleKey) {
+    const pc = ((rootPitchClass % 12) + 12) % 12;
+    return scaleUsesFlats(pc, scaleKey) ? NOTE_NAMES_FLAT[pc] : NOTE_NAMES_SHARP[pc];
+  }
+
+  function getNoteSpelling(midi, scaleRoot = 0, scaleType = 'none') {
+    const pc = ((midi % 12) + 12) % 12;
+    const octave = Math.floor(midi / 12) - 1;
+    let useFlat = scaleUsesFlats(scaleRoot, scaleType);
+
+    // Raised leading tone in harmonic/melodic minor (e.g. F# in G harmonic minor, C# in D harmonic minor)
+    if (useFlat && (scaleType === 'harmonic_minor' || scaleType === 'melodic_minor')) {
+      const interval = ((pc - scaleRoot) % 12 + 12) % 12;
+      if (interval === 11) {
+        useFlat = false;
+      }
+    }
+
+    const noteName = useFlat ? NOTE_NAMES_FLAT[pc] : NOTE_NAMES_SHARP[pc];
+    const solfege = useFlat ? SOLFEGE_FLAT[pc] : SOLFEGE_SHARP[pc];
+    return {
+      noteName,
+      solfege,
+      name: `${noteName}${octave}`,
+      octave,
+    };
+  }
 
   function getScaleNoteRole(midi, rootPitchClass, scaleKey) {
     const scale = SCALES[scaleKey];
@@ -50,14 +94,11 @@
     return a4 * Math.pow(2, (midi - 69) / 12);
   }
 
-  function freqToNoteInfo(freq, a4 = 440) {
+  function freqToNoteInfo(freq, a4 = 440, scaleRoot = 0, scaleType = 'none') {
     const midiFloat = freqToMidi(freq, a4);
     const midi = Math.round(midiFloat);
     const cents = (midiFloat - midi) * 100;
-    const noteIndex = ((midi % 12) + 12) % 12;
-    const octave = Math.floor(midi / 12) - 1;
-    const name = `${NOTE_NAMES[noteIndex]}${octave}`;
-    const solfege = SOLFEGE_NAMES[noteIndex];
+    const spelling = getNoteSpelling(midi, scaleRoot, scaleType);
     const exactFreq = midiToFreq(midi, a4);
 
     return {
@@ -65,24 +106,28 @@
       midi,
       midiFloat,
       cents,
-      name,
-      noteName: NOTE_NAMES[noteIndex],
-      octave,
-      solfege,
+      name: spelling.name,
+      noteName: spelling.noteName,
+      octave: spelling.octave,
+      solfege: spelling.solfege,
       exactFreq,
     };
   }
 
-  function midiToName(midi) {
-    const noteIndex = ((midi % 12) + 12) % 12;
-    const octave = Math.floor(midi / 12) - 1;
-    return `${NOTE_NAMES[noteIndex]}${octave}`;
+  function midiToName(midi, scaleRoot = 0, scaleType = 'none') {
+    return getNoteSpelling(midi, scaleRoot, scaleType).name;
   }
 
   function computeRms(buffer) {
+    let mean = 0;
+    for (let i = 0; i < buffer.length; i++) {
+      mean += buffer[i];
+    }
+    mean /= buffer.length;
+
     let sum = 0;
     for (let i = 0; i < buffer.length; i++) {
-      const v = buffer[i];
+      const v = buffer[i] - mean;
       sum += v * v;
     }
     return Math.sqrt(sum / buffer.length);
@@ -116,8 +161,8 @@
    */
   function detectPitchYIN(buffer, sampleRate, options = {}) {
     const {
-      rmsThreshold = 0.012,
-      yinThreshold = 0.15,
+      rmsThreshold = 0.004,
+      yinThreshold = 0.22,
       minFreq = 60,
       maxFreq = 1400,
       prevFreq = null,
@@ -160,6 +205,21 @@
         }
         tauEstimate = tau;
         break;
+      }
+    }
+
+    // Soft fallback for quiet/breathy tones whose CMNDF dips just above yinThreshold
+    if (tauEstimate === -1) {
+      let bestTau = -1;
+      let bestVal = Math.min(0.28, yinThreshold + 0.06);
+      for (let tau = minTau; tau <= maxTau; tau++) {
+        if (yinBuffer[tau] < bestVal) {
+          bestVal = yinBuffer[tau];
+          bestTau = tau;
+        }
+      }
+      if (bestTau !== -1) {
+        tauEstimate = bestTau;
       }
     }
 
@@ -295,9 +355,14 @@
 
   const api = {
     NOTE_NAMES,
+    NOTE_NAMES_SHARP,
+    NOTE_NAMES_FLAT,
     SOLFEGE_NAMES,
     PITCH_RANGES,
     SCALES,
+    scaleUsesFlats,
+    getScaleRootLabel,
+    getNoteSpelling,
     getScaleNoteRole,
     freqToMidi,
     midiToFreq,
